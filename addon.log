@@ -1,0 +1,2 @@
+2026-11-30 03:00:31,278 INFO Airport database: 7885 airports (bundled)
+2026-11-30 03:00:31,495 INFO OOOI Flight Logger listening on 8099 (ingress) and 8199 (direct, no password), data /tmp/oooi/data, files /tmp/oooi/share
