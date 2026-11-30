@@ -96,6 +96,8 @@ final class AppModel: ObservableObject {
     private var settingsJSON: JSON = [:]
     private var refreshing = false
     private var flushing = false
+    private var cfPromptedThisSession = false
+    private var cfSigningIn = false
     private var toastTask: Task<Void, Never>?
     private var watchTask: Task<Void, Never>?
     private var pollTask: Task<Void, Never>?
@@ -197,6 +199,7 @@ final class AppModel: ObservableObject {
         } catch let e as APIError where e.needsCloudflareAuth {
             conn = .needsCloudflareLogin
             stopLive()
+            maybePromptCloudflare()
             return
         } catch {
             if conn != .needsLogin && conn != .needsCloudflareLogin { conn = .offline }
@@ -279,6 +282,7 @@ final class AppModel: ObservableObject {
                     self.live = false
                     self.conn = .needsCloudflareLogin
                     self.streamTask = nil
+                    self.maybePromptCloudflare()
                     return
                 } catch let e as APIError where e.status == 401 {
                     self.live = false
@@ -675,7 +679,22 @@ final class AppModel: ObservableObject {
         }
     }
 
+    func maybePromptCloudflare() {
+        guard !cfPromptedThisSession, !cfSigningIn,
+              UIApplication.shared.applicationState == .active else { return }
+        cfPromptedThisSession = true
+        Task { await signInWithCloudflare() }
+    }
+
+    func onBackground() {
+        stopLive()
+        if !cfSigningIn { cfPromptedThisSession = false }
+    }
+
     func signInWithCloudflare(url: String? = nil, password: String = "") async {
+        if cfSigningIn { return }
+        cfSigningIn = true
+        defer { cfSigningIn = false }
         if let url {
             let u = API.normalize(url)
             if !u.isEmpty, URL(string: u) != nil {
@@ -703,6 +722,7 @@ final class AppModel: ObservableObject {
             conn = .connecting
             await refresh()
             if conn == .ok {
+                cfPromptedThisSession = false
                 toast(api.cfEmail.isEmpty ? "Signed in via Cloudflare" : "Signed in as \(api.cfEmail)")
                 startLive(force: true)
             } else if conn == .needsLogin {
@@ -723,6 +743,7 @@ final class AppModel: ObservableObject {
     func signOutCloudflare() {
         api.cfToken = ""
         api.cfEmail = ""
+        cfPromptedThisSession = true
         stopLive()
         conn = .needsCloudflareLogin
         toast("Signed out of Cloudflare Access")

@@ -26,8 +26,11 @@ struct OOOILoggerApp: App {
                     }
                 }
                 .onChange(of: phase) { _, p in
-                    if p == .active { model.startLive(); Task { await model.refresh() } }
-                    else if p == .background { model.stopLive() }
+                    if p == .active {
+                        if model.conn == .needsCloudflareLogin { model.maybePromptCloudflare() }
+                        else { model.startLive(); Task { await model.refresh() } }
+                    }
+                    else if p == .background { model.onBackground() }
                 }
                 .task {
                     while !Task.isCancelled {
