@@ -978,7 +978,7 @@ def versioned_page(rel):
             'etag': '"' + hashlib.sha1(body).hexdigest()[:16] + '"'}
 
 
-OPEN_PATHS = {'/login.html', '/css/app.css', '/manifest.webmanifest', '/api/login'}
+OPEN_PATHS = {'/login.html', '/css/app.css', '/manifest.webmanifest', '/api/login', '/api/auth/app-callback'}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -988,6 +988,16 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         if DEV:
             log.info('%s %s', self.address_string(), fmt % args)
+
+    def _cookie(self, name):
+        cookie = self.headers.get('Cookie') or ''
+        prefix = name + '='
+        return next((c.split('=', 1)[1] for c in (x.strip() for x in cookie.split(';')) if c.startswith(prefix)), '')
+
+    def _is_https(self):
+        if (self.headers.get('X-Forwarded-Proto') or '').lower() == 'https':
+            return True
+        return '"https"' in (self.headers.get('CF-Visitor') or '').lower()
 
     def _guard(self):
         if not self.DIRECT:
@@ -999,8 +1009,7 @@ class Handler(BaseHTTPRequestHandler):
         p = self._route()
         if not pw or p in OPEN_PATHS or p.startswith('/icons/'):
             return True
-        cookie = self.headers.get('Cookie') or ''
-        got = next((c.split('=', 1)[1] for c in (x.strip() for x in cookie.split(';')) if c.startswith('oooi_auth=')), '')
+        got = self._cookie('oooi_auth')
         if got and hmac.compare_digest(got, auth_token(pw)):
             return True
         if self.command == 'GET' and p == '/':
@@ -1055,7 +1064,7 @@ class Handler(BaseHTTPRequestHandler):
         can tell the connection is alive (the green Live dot)."""
         self.send_response(200)
         self.send_header('Content-Type', 'text/event-stream')
-        self.send_header('Cache-Control', 'no-cache')
+        self.send_header('Cache-Control', 'no-cache, no-transform')
         self.send_header('X-Accel-Buffering', 'no')
         self.end_headers()
         v = CHANGE_V[0]
@@ -1074,6 +1083,29 @@ class Handler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError, OSError):
             return
 
+    def _app_auth_callback(self):
+        """Hand the Cloudflare Access JWT back to the iPhone app via its oooi:// URL scheme."""
+        qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+        state_val = re.sub(r'[^A-Za-z0-9._-]', '', (qs.get('state') or [''])[0])[:128]
+        cf_jwt = (self.headers.get('Cf-Access-Jwt-Assertion') or '').strip() or self._cookie('CF_Authorization').strip()
+        cf_email = (self.headers.get('Cf-Access-Authenticated-User-Email') or '').strip()
+        params = {}
+        if state_val:
+            params['state'] = state_val
+        if cf_jwt:
+            params['cf_token'] = cf_jwt
+        else:
+            params['ok'] = '1'
+        if cf_email:
+            params['email'] = cf_email
+        loc = 'oooi://auth#' + urllib.parse.urlencode(params)
+        self.send_response(302)
+        self.send_header('Location', loc)
+        self.send_header('Cache-Control', 'no-store')
+        self.send_header('Pragma', 'no-cache')
+        self.send_header('Content-Length', '0')
+        self.end_headers()
+
     def _body(self):
         n = int(self.headers.get('Content-Length') or 0)
         if n > 25 * 1024 * 1024:
@@ -1087,6 +1119,8 @@ class Handler(BaseHTTPRequestHandler):
         if not self._guard():
             return
         p = self._route()
+        if p == '/api/auth/app-callback':
+            return self._app_auth_callback()
         if p == '/api/state':
             return self._json(200, state())
         if p == '/api/events':
@@ -1234,7 +1268,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header('Content-Type', 'application/json')
             self.send_header('Content-Length', str(len(body)))
             if pw:
-                self.send_header('Set-Cookie', f'oooi_auth={auth_token(pw)}; Path=/; Max-Age=31536000; HttpOnly; SameSite=Lax')
+                sec = '; Secure' if self._is_https() else ''
+                self.send_header('Set-Cookie', f'oooi_auth={auth_token(pw)}; Path=/; Max-Age=31536000; HttpOnly; SameSite=Lax{sec}')
             self.end_headers()
             self.wfile.write(body)
             return

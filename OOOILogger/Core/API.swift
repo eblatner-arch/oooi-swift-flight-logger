@@ -3,15 +3,40 @@ import Foundation
 struct APIError: LocalizedError {
     let message: String
     let status: Int          // 0 = could not reach Home Assistant
+    let needsCloudflareAuth: Bool
+
+    init(message: String, status: Int, needsCloudflareAuth: Bool = false) {
+        self.message = message
+        self.status = status
+        self.needsCloudflareAuth = needsCloudflareAuth
+    }
+
     var errorDescription: String? { message }
-    var offline: Bool { status == 0 }
+    var offline: Bool { status == 0 && !needsCloudflareAuth }
     static let unreachable = APIError(message: "Cannot reach Home Assistant. Check your connection.", status: 0)
+    static let cloudflareLoginRequired = APIError(message: "Cloudflare Access requires sign-in.", status: 401, needsCloudflareAuth: true)
 }
 
-/// Talks to the add-on's direct port (for example http://homeassistant:8199) over Tailscale.
+/// Prevents URLSession from silently following Cloudflare Access login redirects into an HTML page.
+private final class RedirectGuard: NSObject, URLSessionTaskDelegate {
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest,
+                    completionHandler: @escaping (URLRequest?) -> Void) {
+        if API.isCloudflareURL(request.url) {
+            completionHandler(nil)
+        } else {
+            completionHandler(request)
+        }
+    }
+}
+
+/// Talks to the add-on's direct port (for example https://oooi.eblatner.com through Cloudflare Access,
+/// or http://homeassistant:8199 over Tailscale / LAN).
 final class API {
     static let shared = API()
     private let session: URLSession
+    private let redirectGuard = RedirectGuard()
 
     private init() {
         let c = URLSessionConfiguration.default
@@ -21,7 +46,7 @@ final class API {
         c.httpCookieAcceptPolicy = .never
         c.requestCachePolicy = .reloadIgnoringLocalCacheData
         c.waitsForConnectivity = false
-        session = URLSession(configuration: c)
+        session = URLSession(configuration: c, delegate: redirectGuard, delegateQueue: nil)
     }
 
     var baseString: String {
@@ -33,18 +58,69 @@ final class API {
         get { UserDefaults.standard.string(forKey: "authToken") ?? "" }
         set { UserDefaults.standard.set(newValue, forKey: "authToken") }
     }
+    /// The Cloudflare Access CF_Authorization JWT, stored in Keychain.
+    var cfToken: String {
+        get { KeychainStore.load("cf_authorization") }
+        set { KeychainStore.save(newValue, account: "cf_authorization") }
+    }
+    /// Optional email from Cloudflare Access sign-in (display-only).
+    var cfEmail: String {
+        get {
+            let saved = UserDefaults.standard.string(forKey: "cfEmail") ?? ""
+            if !saved.isEmpty { return saved }
+            return CloudflareAuth.jwtEmail(cfToken) ?? ""
+        }
+        set { UserDefaults.standard.set(newValue, forKey: "cfEmail") }
+    }
+
+    private var cookieHeader: String? {
+        var parts: [String] = []
+        if !cfToken.isEmpty { parts.append("CF_Authorization=\(cfToken)") }
+        if !token.isEmpty { parts.append("oooi_auth=\(token)") }
+        return parts.isEmpty ? nil : parts.joined(separator: "; ")
+    }
 
     static func normalize(_ s: String) -> String {
         var v = s.trimmingCharacters(in: .whitespacesAndNewlines)
         if v.isEmpty { return "" }
-        if !v.lowercased().hasPrefix("http://") && !v.lowercased().hasPrefix("https://") { v = "http://" + v }
+        let low = v.lowercased()
+        if !low.hasPrefix("http://") && !low.hasPrefix("https://") {
+            let hostPart = low.split(separator: "/").first.map(String.init) ?? low
+            let isIPv4 = hostPart.split(separator: ".").count == 4 && hostPart.allSatisfy { $0.isNumber || $0 == "." }
+            let isLocal = hostPart.contains(":") || !hostPart.contains(".") || isIPv4
+                || hostPart.hasSuffix(".local") || hostPart.hasSuffix(".lan")
+            v = (isLocal ? "http://" : "https://") + v
+        }
         while v.hasSuffix("/") { v.removeLast() }
         return v
     }
     var base: URL? { baseString.isEmpty ? nil : URL(string: baseString + "/") }
     var configured: Bool { base != nil }
+    var usesHTTPS: Bool { baseString.lowercased().hasPrefix("https://") }
 
     func url(_ path: String) -> URL? { base.flatMap { URL(string: path, relativeTo: $0)?.absoluteURL } }
+
+    static func isCloudflareURL(_ url: URL?) -> Bool {
+        guard let url else { return false }
+        let host = (url.host ?? "").lowercased()
+        if host == "cloudflareaccess.com" || host.hasSuffix(".cloudflareaccess.com") { return true }
+        if url.path.lowercased().hasPrefix("/cdn-cgi/access/") { return true }
+        return false
+    }
+
+    static func isCloudflareChallenge(_ http: HTTPURLResponse) -> Bool {
+        if (300..<400).contains(http.statusCode), let loc = http.value(forHTTPHeaderField: "Location") {
+            let low = loc.lowercased()
+            if low.contains("cloudflareaccess.com") || low.contains("/cdn-cgi/access/") { return true }
+            if isCloudflareURL(URL(string: loc)) { return true }
+        }
+        if isCloudflareURL(http.url) { return true }
+        if http.statusCode == 403 && http.value(forHTTPHeaderField: "CF-Ray") != nil {
+            let ct = (http.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
+            if ct.contains("text/html") { return true }
+        }
+        return false
+    }
 
     func raw(_ method: String, _ path: String, body: Data? = nil, contentType: String? = nil,
              headers: [String: String] = [:], timeout: TimeInterval = 15, metrics: MetricsCatcher? = nil) async throws -> (Data, HTTPURLResponse) {
@@ -53,11 +129,12 @@ final class API {
         req.httpMethod = method
         req.httpBody = body
         if let contentType { req.setValue(contentType, forHTTPHeaderField: "Content-Type") }
-        if !token.isEmpty { req.setValue("oooi_auth=\(token)", forHTTPHeaderField: "Cookie") }
+        if let cookie = cookieHeader { req.setValue(cookie, forHTTPHeaderField: "Cookie") }
         for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
         let data: Data, resp: URLResponse
         do { (data, resp) = try await session.data(for: req, delegate: metrics) } catch { throw APIError.unreachable }
         guard let http = resp as? HTTPURLResponse else { throw APIError.unreachable }
+        if Self.isCloudflareChallenge(http) { throw APIError.cloudflareLoginRequired }
         return (data, http)
     }
 
@@ -81,9 +158,12 @@ final class API {
         guard let u = url("api/events") else { throw APIError.unreachable }
         var req = URLRequest(url: u, timeoutInterval: 45)
         req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
-        if !token.isEmpty { req.setValue("oooi_auth=\(token)", forHTTPHeaderField: "Cookie") }
+        if let cookie = cookieHeader { req.setValue(cookie, forHTTPHeaderField: "Cookie") }
         let (bytes, resp) = try await session.bytes(for: req)
-        guard (resp as? HTTPURLResponse)?.statusCode == 200 else { throw APIError(message: "No live stream", status: (resp as? HTTPURLResponse)?.statusCode ?? 0) }
+        guard let http = resp as? HTTPURLResponse else { throw APIError.unreachable }
+        if Self.isCloudflareChallenge(http) { throw APIError.cloudflareLoginRequired }
+        if http.statusCode == 401 { throw APIError(message: "Log in again.", status: 401) }
+        guard http.statusCode == 200 else { throw APIError(message: "No live stream", status: http.statusCode) }
         return bytes
     }
 
@@ -104,11 +184,21 @@ final class API {
     }
 }
 
-/// Collects URLSession timing for one request (used by the scan timer).
+/// Collects URLSession timing for one request (used by the scan timer) and guards Cloudflare redirects.
 final class MetricsCatcher: NSObject, URLSessionTaskDelegate {
     private(set) var transaction: URLSessionTaskTransactionMetrics?
     func urlSession(_ session: URLSession, task: URLSessionTask, didFinishCollecting metrics: URLSessionTaskMetrics) {
         transaction = metrics.transactionMetrics.last
+    }
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest,
+                    completionHandler: @escaping (URLRequest?) -> Void) {
+        if API.isCloudflareURL(request.url) {
+            completionHandler(nil)
+        } else {
+            completionHandler(request)
+        }
     }
     /// Seconds spent sending the photo (connect + upload) and waiting for the add-on's answer (Gemini).
     var split: (upload: Double, server: Double)? {

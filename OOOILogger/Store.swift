@@ -9,7 +9,7 @@ struct OutOp: Codable, Identifiable, Equatable {
     var body: Data?
 }
 
-enum Conn: Equatable { case notSetUp, connecting, ok, offline, needsLogin }
+enum Conn: Equatable { case notSetUp, connecting, ok, offline, needsLogin, needsCloudflareLogin }
 
 enum AppTab: String, CaseIterable { case log, list, stats, map, set
     var title: String { ["log": "Log", "list": "Flights", "stats": "Stats", "map": "Map", "set": "Settings"][rawValue]! }
@@ -186,15 +186,20 @@ final class AppModel: ObservableObject {
         refreshing = true; defer { refreshing = false }
         if conn != .ok && !loaded { conn = .connecting }
         _ = await flushOutbox()
+        if conn == .needsCloudflareLogin || conn == .needsLogin { return }
         do {
             let (data, http) = try await api.raw("GET", "api/state")
-            if http.statusCode == 401 { conn = .needsLogin; return }
+            if http.statusCode == 401 { conn = .needsLogin; stopLive(); return }
             guard http.statusCode == 200, applyState(data) else { conn = .offline; return }
             try? data.write(to: Self.file("state.json"), options: .atomic)
             loaded = true
             conn = .ok
+        } catch let e as APIError where e.needsCloudflareAuth {
+            conn = .needsCloudflareLogin
+            stopLive()
+            return
         } catch {
-            if conn != .needsLogin { conn = .offline }
+            if conn != .needsLogin && conn != .needsCloudflareLogin { conn = .offline }
             return
         }
         refreshing = false
@@ -247,6 +252,7 @@ final class AppModel: ObservableObject {
     /// and whenever nothing (not even a ping) has arrived for 35 s.
     func startLive(force: Bool = false) {
         guard api.configured else { live = false; return }
+        if !force && (conn == .needsCloudflareLogin || conn == .needsLogin) { live = false; return }
         if streamTask != nil && !force && Date().timeIntervalSince(lastSeen) < 20 { return }
         streamTask?.cancel()
         streamTask = Task { [weak self] in
@@ -269,6 +275,16 @@ final class AppModel: ObservableObject {
                             if !Task.isCancelled { await self.refresh() }
                         }
                     }
+                } catch let e as APIError where e.needsCloudflareAuth {
+                    self.live = false
+                    self.conn = .needsCloudflareLogin
+                    self.streamTask = nil
+                    return
+                } catch let e as APIError where e.status == 401 {
+                    self.live = false
+                    self.conn = .needsLogin
+                    self.streamTask = nil
+                    return
                 } catch {}
                 self.live = false
                 if Task.isCancelled { return }
@@ -281,6 +297,7 @@ final class AppModel: ObservableObject {
 
     /// Called every few seconds: a stream that has gone quiet is dead even if it looks open.
     func checkLive() {
+        if conn == .needsCloudflareLogin || conn == .needsLogin { return }
         if live && Date().timeIntervalSince(lastSeen) > 35 { live = false; startLive(force: true) }
         else if streamTask == nil { startLive() }
     }
@@ -306,8 +323,9 @@ final class AppModel: ObservableObject {
                 try await api.call(op.method, op.path, body: op.body, contentType: op.body == nil ? nil : "application/json")
                 outbox.removeFirst(); saveOutbox(); sent = true
             } catch let e as APIError {
+                if e.needsCloudflareAuth { conn = .needsCloudflareLogin; stopLive(); return false }
                 if e.offline { conn = .offline; return false }
-                if e.status == 401 { conn = .needsLogin; return false }
+                if e.status == 401 { conn = .needsLogin; stopLive(); return false }
                 // Home Assistant refused this change (for example a column name used twice): drop it.
                 outbox.removeFirst(); saveOutbox(); rebuild(); toast(e.message)
             } catch { return false }
@@ -316,7 +334,7 @@ final class AppModel: ObservableObject {
         return true
     }
 
-    private var offlineNow: Bool { conn == .offline || conn == .notSetUp || conn == .needsLogin }
+    private var offlineNow: Bool { conn == .offline || conn == .notSetUp || conn == .needsLogin || conn == .needsCloudflareLogin }
 
     // MARK: - Toast
 
@@ -331,6 +349,7 @@ final class AppModel: ObservableObject {
     var statusLine: (MsgKind, String) {
         switch conn {
         case .notSetUp: return (.warn, "Saved on this iPhone · Set up Home Assistant in Settings")
+        case .needsCloudflareLogin: return (.bad, "Cloudflare session expired · tap to sign in")
         case .needsLogin: return (.bad, "Log in again in Settings")
         case .offline:
             return outbox.isEmpty ? (.bad, "Cannot reach the add-on · showing saved copy")
@@ -570,7 +589,13 @@ final class AppModel: ObservableObject {
             if form.tail.isEmpty { focusRequest = .tail }
         } catch {
             timing(false)
-            scanMsg = ScanMsg(kind: .bad, text: (error as? APIError)?.message ?? "The scan did not finish. Try again, or type the times in.")
+            if let e = error as? APIError, e.needsCloudflareAuth {
+                conn = .needsCloudflareLogin
+                stopLive()
+                scanMsg = ScanMsg(kind: .bad, text: "Cloudflare session expired. Tap Sign in at the top, then scan again.")
+            } else {
+                scanMsg = ScanMsg(kind: .bad, text: (error as? APIError)?.message ?? "The scan did not finish. Try again, or type the times in.")
+            }
         }
     }
 
@@ -625,21 +650,82 @@ final class AppModel: ObservableObject {
 
     func connectServer(url: String, password: String) async {
         let u = API.normalize(url)
-        guard !u.isEmpty, URL(string: u) != nil else { toast("Enter the address, for example http://homeassistant:8199"); return }
+        guard !u.isEmpty, URL(string: u) != nil else { toast("Enter the address, for example https://oooi.eblatner.com"); return }
         let changed = u != api.baseString
         api.baseString = u
-        if changed { api.token = "" }
+        if changed {
+            api.token = ""
+            api.cfToken = ""
+            api.cfEmail = ""
+        }
         conn = .connecting
         do {
             try await api.login(password: password)
             await refresh()
             if conn == .ok { toast("Connected to Home Assistant"); startLive(force: true) }
+            else if conn == .needsCloudflareLogin { await signInWithCloudflare(password: password) }
             else if conn == .needsLogin { toast("Home Assistant wants the app password.") }
             else { toast("Cannot reach Home Assistant at that address.") }
+        } catch let e as APIError where e.needsCloudflareAuth {
+            conn = .needsCloudflareLogin
+            await signInWithCloudflare(password: password)
         } catch {
             conn = (error as? APIError)?.status == 401 ? .needsLogin : .offline
             toast(error.localizedDescription)
         }
+    }
+
+    func signInWithCloudflare(url: String? = nil, password: String = "") async {
+        if let url {
+            let u = API.normalize(url)
+            if !u.isEmpty, URL(string: u) != nil {
+                if u != api.baseString {
+                    api.baseString = u
+                    api.token = ""
+                    api.cfToken = ""
+                    api.cfEmail = ""
+                }
+            }
+        }
+        guard let base = api.base else {
+            toast("Enter the address first, for example https://oooi.eblatner.com")
+            return
+        }
+        do {
+            let res = try await CloudflareAuth.shared.signIn(baseURL: base)
+            if !res.token.isEmpty {
+                api.cfToken = res.token
+                api.cfEmail = res.email ?? CloudflareAuth.jwtEmail(res.token) ?? ""
+            }
+            if !password.isEmpty {
+                try? await api.login(password: password)
+            }
+            conn = .connecting
+            await refresh()
+            if conn == .ok {
+                toast(api.cfEmail.isEmpty ? "Signed in via Cloudflare" : "Signed in as \(api.cfEmail)")
+                startLive(force: true)
+            } else if conn == .needsLogin {
+                toast("Cloudflare sign-in OK · enter app password in Settings")
+            } else if conn == .needsCloudflareLogin {
+                toast("Cloudflare Access still requires sign-in.")
+            } else {
+                toast("Cannot reach Home Assistant at that address.")
+            }
+        } catch let e as CloudflareAuthError {
+            if case .cancelled = e { return }
+            toast(e.localizedDescription)
+        } catch {
+            toast(error.localizedDescription)
+        }
+    }
+
+    func signOutCloudflare() {
+        api.cfToken = ""
+        api.cfEmail = ""
+        stopLive()
+        conn = .needsCloudflareLogin
+        toast("Signed out of Cloudflare Access")
     }
 
     func connectGoogle() async {

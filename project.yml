@@ -39,6 +39,11 @@ targets:
         NSCameraUsageDescription: "Takes a photo of the ACARS-PREVIOUS OOOI page so Gemini can read the times."
         NSPhotoLibraryUsageDescription: "Picks a photo of the ACARS-PREVIOUS OOOI page to scan."
         NSLocalNetworkUsageDescription: "Reaches your Home Assistant add-on over Tailscale or your home network."
+        CFBundleURLTypes:
+          - CFBundleTypeRole: Editor
+            CFBundleURLName: com.ericsflights.oooilogger
+            CFBundleURLSchemes:
+              - oooi
         NSAppTransportSecurity:
           NSAllowsArbitraryLoads: true
           NSAllowsLocalNetworking: true

@@ -94,40 +94,49 @@ struct HeaderView: View {
         let dot: Color = kind == .good ? T.good : kind == .warn ? T.warn : kind == .bad ? T.bad : T.muted
         let sync = HStack(spacing: 6) {
             Circle().fill(dot).frame(width: 8, height: 8)
-            Text(text).font(F.body(13, 500)).foregroundStyle(T.muted).lineLimit(2)
+            Text(text).font(F.body(13, 500)).foregroundStyle(m.conn == .needsCloudflareLogin ? T.bad : T.muted).lineLimit(2)
         }
         let title = HStack(alignment: .center, spacing: 10) {
             Text("OOOI Flight Logger").font(F.display(26, 700)).tracking(0.26).foregroundStyle(T.ink)
             Spacer(minLength: 0)
             HABadge()
         }
-        VStack(alignment: .leading, spacing: 12) { title; sync }
+        VStack(alignment: .leading, spacing: 12) {
+            title
+            if m.conn == .needsCloudflareLogin {
+                Button { Task { await m.signInWithCloudflare() } } label: { sync }.buttonStyle(.plain)
+            } else {
+                sync
+            }
+        }
     }
 }
 
 /// Green when the app is talking to the add-on on the Home Assistant box, gray when it isn't.
-/// Tap it to check again (or to set it up).
+/// Tap it to check again (or to set it up / sign in via Cloudflare).
 /// Live, like the Flight Tracker app: green while the add-on's change stream is open, amber while
 /// connecting, gray on the phone's saved copy. The dot pulses when a change arrives. Tap to reconnect.
 struct HABadge: View {
     @EnvironmentObject var m: AppModel
     @State private var pulse = false
     var body: some View {
-        let offline = m.conn == .offline || m.conn == .notSetUp || m.conn == .needsLogin
-        let c: Color = m.live ? T.good : offline ? T.muted : T.warn
-        let text = m.live ? "Live" : offline ? "Offline" : "Connecting"
+        let needsCF = m.conn == .needsCloudflareLogin
+        let offline = m.conn == .offline || m.conn == .notSetUp || m.conn == .needsLogin || needsCF
+        let c: Color = m.live ? T.good : needsCF ? T.bad : offline ? T.muted : T.warn
+        let text = m.live ? "Live" : needsCF ? "Sign in" : offline ? "Offline" : "Connecting"
         Button {
-            if m.conn == .notSetUp || m.conn == .needsLogin { m.show(.set) }
+            if needsCF { Task { await m.signInWithCloudflare() } }
+            else if m.conn == .notSetUp || m.conn == .needsLogin { m.show(.set) }
             else { m.startLive(force: true); Task { await m.refresh() } }
         } label: {
             HStack(spacing: 6) {
                 Circle().fill(c).frame(width: 9, height: 9)
                     .overlay(Circle().stroke(c.opacity(pulse ? 0 : 0.7), lineWidth: pulse ? 9 : 0).scaleEffect(pulse ? 2.2 : 1))
-                Text(text).font(F.display(13, 600)).tracking(0.78).textCase(.uppercase).foregroundStyle(m.live ? T.good : T.muted)
+                Text(text).font(F.display(13, 600)).tracking(0.78).textCase(.uppercase).foregroundStyle(m.live ? T.good : needsCF ? T.bad : T.muted)
             }
             .padding(.vertical, 5).padding(.horizontal, 10)
             .background(Capsule().fill(T.surface))
-            .overlay(Capsule().stroke(m.live ? T.good.opacity(0.4) : T.line, lineWidth: 1))
+            .overlay(Capsule().stroke(m.live ? T.good.opacity(0.4) : needsCF ? T.bad.opacity(0.5) : T.line, lineWidth: 1))
         }
         .buttonStyle(.plain)
         .onChange(of: m.liveFlash) { _, _ in
@@ -135,7 +144,7 @@ struct HABadge: View {
             withAnimation(.easeOut(duration: 0.9)) { pulse = true }
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.95) { pulse = false }
         }
-        .accessibilityLabel(m.live ? "Live: connected to Home Assistant" : offline ? "Offline: showing the saved copy" : "Connecting to Home Assistant")
+        .accessibilityLabel(m.live ? "Live: connected to Home Assistant" : needsCF ? "Sign in with Cloudflare Access" : offline ? "Offline: showing the saved copy" : "Connecting to Home Assistant")
     }
 }
 

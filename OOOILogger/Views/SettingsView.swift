@@ -110,33 +110,64 @@ struct SettingsView: View {
     // MARK: Home Assistant connection (this app only)
 
     private var serverCard: some View {
-        Card {
+        let cfTok = API.shared.cfToken
+        let cfEmail = API.shared.cfEmail
+        let cfExp = cfTok.isEmpty ? nil : CloudflareAuth.jwtExpiry(cfTok)
+        let normURL = API.normalize(serverURL)
+        let showCF = m.conn == .needsCloudflareLogin || !cfTok.isEmpty || normURL.lowercased().hasPrefix("https://")
+        return Card {
             LabelText("Home Assistant")
             let (text, kind): (String, MsgKind) = {
                 switch m.conn {
                 case .notSetUp: return ("Not set up yet. Flights you save are kept on this iPhone until it can reach the add-on.", .warn)
                 case .connecting: return ("Connecting…", .plain)
                 case .ok: return ("Connected to \(API.shared.baseString).", .good)
-                case .offline: return ("Can't reach \(API.shared.baseString) right now. Check Tailscale is on. Everything on this iPhone still works" + (m.pendingUploads > 0 ? ", and \(m.pendingUploads) change\(m.pendingUploads == 1 ? "" : "s") will upload when it's back." : "."), .bad)
+                case .offline: return ("Can't reach \(API.shared.baseString) right now. Check your connection. Everything on this iPhone still works" + (m.pendingUploads > 0 ? ", and \(m.pendingUploads) change\(m.pendingUploads == 1 ? "" : "s") will upload when it's back." : "."), .bad)
+                case .needsCloudflareLogin: return ("Cloudflare Access requires sign-in. Tap Sign in with Cloudflare below to authenticate in a browser sheet.", .bad)
                 case .needsLogin: return ("The add-on wants its app password.", .bad)
                 }
             }()
             MsgBox(kind: kind, text: text)
             VStack(alignment: .leading, spacing: 5) {
                 LabelText("Address")
-                TextField("", text: $serverURL, prompt: prompt("http://homeassistant:8199"))
+                TextField("", text: $serverURL, prompt: prompt("https://oooi.eblatner.com"))
                     .keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled().inputChrome(mono: true, size: 16)
             }
             VStack(alignment: .leading, spacing: 5) {
                 LabelText("App password")
-                SecureField("", text: $password, prompt: prompt(API.shared.token.isEmpty ? "Only if app_password is set" : "Saved · type to change"))
+                SecureField("", text: $password, prompt: prompt(API.shared.token.isEmpty ? "Optional (if app_password is set)" : "Saved · type to change"))
                     .inputChrome(size: 16)
             }
-            Small("The add-on's own port (8199) over Tailscale: use your Home Assistant's Tailscale name or 100.x address. The password is app_password from the add-on Configuration tab, if you set one.")
+            if !cfTok.isEmpty {
+                let who = cfEmail.isEmpty ? "Cloudflare Access session saved" : "Cloudflare Access: \(cfEmail)"
+                let expText = cfExp.map { " · expires \(dateFormatter("MMM d, h:mm a", utc: false).string(from: $0))" } ?? ""
+                Small(who + expText)
+            }
+            Small("Use your Cloudflare Access URL (for example https://oooi.eblatner.com) or your Home Assistant's Tailscale / LAN address on port 8199. Cloudflare sign-in opens a Safari sheet so email codes and Google SSO work.")
+            if showCF {
+                HStack(spacing: 10) {
+                    Button(connecting ? "Signing in…" : (cfTok.isEmpty || m.conn == .needsCloudflareLogin ? "Sign in with Cloudflare" : "Re-authenticate")) {
+                        hideKeyboard(); connecting = true
+                        Task {
+                            await m.signInWithCloudflare(url: serverURL, password: password)
+                            password = ""
+                            serverURL = API.shared.baseString
+                            connecting = false
+                        }
+                    }
+                    .buttonStyle(BtnStyle(kind: m.conn == .needsCloudflareLogin || cfTok.isEmpty ? .primary : .normal))
+                    .disabled(connecting || serverURL.trimmingCharacters(in: .whitespaces).isEmpty)
+                    if !cfTok.isEmpty {
+                        Button("Sign out") { m.signOutCloudflare() }
+                            .buttonStyle(BtnStyle(block: false))
+                            .disabled(connecting)
+                    }
+                }
+            }
             Button(connecting ? "Connecting…" : "Connect") {
                 hideKeyboard(); connecting = true
                 Task { await m.connectServer(url: serverURL, password: password); password = ""; serverURL = API.shared.baseString; connecting = false }
-            }.buttonStyle(BtnStyle(kind: .primary)).disabled(connecting || serverURL.trimmingCharacters(in: .whitespaces).isEmpty)
+            }.buttonStyle(BtnStyle(kind: m.conn == .needsCloudflareLogin ? .normal : .primary)).disabled(connecting || serverURL.trimmingCharacters(in: .whitespaces).isEmpty)
         }
     }
 
